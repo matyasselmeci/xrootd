@@ -36,6 +36,7 @@ add_executable(xrdcl-test
 # Tests depending on XrdClHttp linkage
 add_executable(xrdcl-http-test
   CopyTest.cc
+  PrefetchChainTeardownTest.cc
   VectorReadTest.cc
 )
 

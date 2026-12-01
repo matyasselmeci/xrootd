@@ -1386,6 +1386,19 @@ CurlWorker::Run() {
                 m_logger->Debug(kLogXrdClHttp, "Ignoring continuation of operation that has already completed");
                 continue;
             }
+            // If the file was closed while this op was paused, deliver the cancellation
+            // and remove the paused handle from the multi handle directly — no need to
+            // unpause libcurl and drive through the write callback.
+            if (op->IsCancelled()) {
+                m_logger->Debug(kLogXrdClHttp, "Cancelling paused prefetch op on file close");
+                auto curl = op->GetCurlHandle();
+                if (curl) {
+                    remove_op(curl);
+                }
+                op->Fail(XrdCl::errOperationExpired, XrdClHttp::kPrefetchCancelledOnClose,
+                    "Operation cancelled on file close");
+                continue;
+            }
             m_logger->Debug(kLogXrdClHttp, "Continuing the curl handle from op %p on thread %d", op.get(), getthreadid());
             auto curl = op->GetCurlHandle();
             if (!op->ContinueHandle()) {
@@ -1764,7 +1777,10 @@ CurlWorker::Run() {
                     if (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR) {
                         // We cannot invoke the failure from within a callback as the curl thread and
                         // original thread of execution may fight over the ownership of the handle memory.
-                        switch (op->GetError()) {
+                        if (op->IsCancelled()) {
+                            op->Fail(XrdCl::errOperationExpired, XrdClHttp::kPrefetchCancelledOnClose,
+                                "Operation cancelled on file close");
+                        } else switch (op->GetError()) {
                         case CurlOperation::OpError::ErrHeaderTimeout:
 #ifdef HAVE_XPROTOCOL_TIMEREXPIRED
                             op->Fail(XrdCl::errOperationExpired, 0, "Origin did not respond with headers within timeout");
