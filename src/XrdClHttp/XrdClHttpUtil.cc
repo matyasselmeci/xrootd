@@ -42,6 +42,7 @@
 
 #include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <pthread.h>
 #else
@@ -53,11 +54,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <typeinfo>
 #include <utility>
 
 using namespace XrdClHttp;
@@ -106,6 +109,69 @@ pid_t getthreadid() {
 #else
    return getpid();
 #endif
+}
+
+// Temporary diagnostic: preserve the exception before worker cleanup aborts.
+[[noreturn]] void ReportWorkerException(const std::exception *exception) {
+    char path[4096];
+    int fd = -1;
+#ifdef __APPLE__
+    const char *home = std::getenv("HOME");
+    if (home) {
+        int length = std::snprintf(path, sizeof(path), "%s/Library/Logs/DiagnosticReports", home);
+        if (length > 0 && static_cast<size_t>(length) < sizeof(path)) {
+            if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+                std::perror("XrdClHttp: could not create DiagnosticReports directory");
+            }
+            length = std::snprintf(path, sizeof(path),
+                "%s/Library/Logs/DiagnosticReports/xrdclhttp-exception-XXXXXX.crash", home);
+            if (length > 0 && static_cast<size_t>(length) < sizeof(path)) {
+                fd = mkstemps(path, 6);
+                if (fd < 0) std::perror("XrdClHttp: could not create exception report in DiagnosticReports");
+            }
+        }
+    }
+#endif
+    if (fd < 0) {
+        std::snprintf(path, sizeof(path), "/tmp/xrdclhttp-exception-XXXXXX.crash");
+        fd = mkstemps(path, 6);
+    }
+    FILE *report = nullptr;
+    if (fd < 0) {
+        std::perror("XrdClHttp: could not create exception report");
+    } else {
+        report = fdopen(fd, "w");
+        if (!report) {
+            std::perror("XrdClHttp: could not open exception report");
+            close(fd);
+        }
+    }
+
+    auto print_report = [&](FILE *out) {
+        std::fprintf(out, "XrdClHttp CurlWorker::Run exception; pid=%ld thread=%ld\n",
+                     static_cast<long>(getpid()), static_cast<long>(getthreadid()));
+        if (exception) {
+            std::fprintf(out, "type=%s\nwhat=%s\n", typeid(*exception).name(), exception->what());
+            if (const auto *system_error = dynamic_cast<const std::system_error *>(exception)) {
+                std::fprintf(out, "error_category=%s\nerror_value=%d\n",
+                             system_error->code().category().name(), system_error->code().value());
+            }
+        } else {
+            std::fprintf(out, "type=non-std exception\n");
+        }
+    };
+
+    print_report(stderr);
+    if (report) {
+        print_report(report);
+        if (std::fclose(report) != 0) {
+            std::perror("XrdClHttp: could not finish exception report");
+        } else {
+            std::fprintf(stderr, "XrdClHttp exception report: %s\n", path);
+        }
+    }
+    std::fflush(stderr);
+    std::abort();
 }
 
 }
@@ -1225,13 +1291,10 @@ CurlWorker::RunStatic(CurlWorker *myself)
     }
     try {
         myself->Run();
+    } catch (const std::exception &exception) {
+        ReportWorkerException(&exception);
     } catch (...) {
-        myself->m_logger->Warning(kLogXrdClHttp, "Curl worker got an exception");
-        {
-            std::unique_lock lock(m_workers_mutex);
-            auto iter = std::remove_if(m_workers.begin(), m_workers.end(), [&](std::unique_ptr<XrdClHttp::CurlWorker> &worker){return worker.get() == myself;});
-            m_workers.erase(iter);
-        }
+        ReportWorkerException(nullptr);
     }
 }
 
