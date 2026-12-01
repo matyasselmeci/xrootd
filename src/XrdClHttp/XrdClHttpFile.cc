@@ -190,6 +190,36 @@ private:
     XrdCl::ResponseHandler *m_handler;
 };
 
+// Response handler installed by File::CancelPrefetch() when a paused prefetch op needs
+// to be woken up just to be torn down.  Holds a strong ref to the PrefetchDefaultHandler
+// (whose lifetime is independent of File) so the cancellation is delivered safely even
+// if File has been destroyed before the worker drains the continue queue.
+//
+// Holds the strong ref via shared_ptr so PrefetchDefaultHandler outlives any in-flight
+// cancellation delivery; otherwise File::~File could destroy the handler before this
+// callback fires.  The 1-byte buffer is unused once Write() short-circuits on
+// IsCancelled(), but a non-null buffer is still required by CurlReadOp::Continue().
+class CancelResponseHandler : public XrdCl::ResponseHandler {
+public:
+    explicit CancelResponseHandler(std::shared_ptr<XrdCl::ResponseHandler> dh)
+        : m_dh(std::move(dh)) {}
+
+    char *GetBuffer() { return m_buf; }
+
+    virtual void HandleResponse(XrdCl::XRootDStatus *status, XrdCl::AnyObject *response) override {
+        std::unique_ptr<CancelResponseHandler> self(this);
+        delete response;
+        if (m_dh) {
+            m_dh->HandleResponse(status, nullptr);
+        } else {
+            delete status;
+        }
+    }
+private:
+    std::shared_ptr<XrdCl::ResponseHandler> m_dh;
+    char m_buf[1];
+};
+
 } // anonymous namespace
 
 // Note: these values are typically overwritten by `CurlFactory::CurlFactory`;
@@ -199,7 +229,57 @@ struct timespec XrdClHttp::File::m_default_header_timeout = {9, 500'000'000};
 struct timespec XrdClHttp::File::m_fed_timeout = {5, 0};
 
 
+void
+File::CancelPrefetch() {
+    // If Open() never succeeded, the prefetch handler is null and there is nothing to do.
+    if (!m_default_prefetch_handler) return;
+    // We must observe and modify m_prefetch_op under m_prefetch_mutex, the same lock
+    // that ReadPrefetch() / PrefetchResponseHandler take, to avoid racing with a
+    // concurrent Read that may be appending to the prefetch handler chain.
+    std::shared_ptr<XrdClHttp::CurlReadOp> op;
+    bool was_paused = false;
+    {
+        std::unique_lock lock(m_default_prefetch_handler->m_prefetch_mutex);
+        if (m_prefetch_op && !m_prefetch_op->IsDone()) {
+            op = m_prefetch_op;
+            // Set the cancel flag while the lock is held: this happens-before any
+            // subsequent worker-thread read of IsCancelled() in CurlReadOp::Write(),
+            // which is the primary deterministic cancellation channel.
+            op->Cancel();
+            // Snapshot IsPaused() under the lock.  Even with m_is_paused atomic, taking
+            // the snapshot here avoids the worker concurrently transitioning the op
+            // through a pause+deliver cycle that would leave it parked indefinitely.
+            was_paused = op->IsPaused();
+        }
+        // Once we've decided to cancel, disable further prefetch decisions on this file
+        // so a racing Read() can't observe the cancel-in-progress op and try to extend it.
+        m_default_prefetch_handler->m_prefetch_enabled.store(false, std::memory_order_relaxed);
+        m_prefetch_op.reset();
+    }
+    if (!op) return;
+    if (was_paused) {
+        // The op is parked in libcurl waiting for the next Read.  Wake the worker via the
+        // continue queue so it can drain the slot promptly.  CurlReadOp::Continue calls
+        // m_continue_queue->Produce, which may briefly block — done outside the lock.
+        // CancelResponseHandler holds a shared_ptr to m_default_prefetch_handler, so the
+        // delivery is safe even if `this` File is destroyed before the worker drains it.
+        auto *ch = new CancelResponseHandler(m_default_prefetch_handler);
+        op->Continue(op, ch, ch->GetBuffer(), 1);
+    }
+    // If not paused, the worker thread will reach CurlReadOp::Write(), observe IsCancelled(),
+    // return 0 from the write callback, and tear the slot down via CURLE_WRITE_ERROR.
+}
+
 File::~File() noexcept {
+    CancelPrefetch();
+    // Detach the prefetch default handler from this File so any in-flight
+    // PrefetchResponseHandler that wakes up after destruction completes sees a
+    // null File pointer (under the lock) and skips touching File-owned memory.
+    // Must happen after CancelPrefetch (which still needs the live File) and
+    // before any other File-owned member is destroyed.
+    if (m_default_prefetch_handler) {
+        m_default_prefetch_handler->DetachFile();
+    }
     auto handler = m_put_handler.load(std::memory_order_acquire);
     if (handler) {
         // We must wait for all ongoing writes to complete; the XrdCl::File
@@ -395,6 +475,10 @@ File::Close(XrdCl::ResponseHandler *handler,
         return XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errInvalidOp);
     }
     m_is_opened = false;
+
+    // Tear down any outstanding prefetch op so its worker slot is freed immediately
+    // instead of waiting up to the transfer-stall timeout (60s).
+    CancelPrefetch();
 
     std::unique_ptr<XrdCl::XRootDStatus> status(new XrdCl::XRootDStatus{});
     if (m_put_op && !m_put_op->HasFailed()) {
@@ -606,8 +690,18 @@ File::Read(uint64_t                offset,
         }
         return status;
     } else if (m_full_download.load(std::memory_order_relaxed)) {
-        std::unique_lock lock(m_default_prefetch_handler->m_prefetch_mutex);
-        if (m_prefetch_op && m_prefetch_op->IsDone() && (static_cast<off_t>(offset) == m_prefetch_offset.load(std::memory_order_acquire))) {
+        bool eof = false;
+        {
+            std::unique_lock lock(m_default_prefetch_handler->m_prefetch_mutex);
+            eof = m_prefetch_op && m_prefetch_op->IsDone() &&
+                  (static_cast<off_t>(offset) == m_prefetch_offset.load(std::memory_order_acquire));
+        }
+        // Release the lock before calling the user's handler.  The handler may close
+        // the file synchronously (e.g., XrdClS3DownloadHandler reacts to a 0-byte
+        // chunk by calling File::Close), and File::Close → CancelPrefetch re-acquires
+        // the same non-recursive mutex.  Holding the lock across the callback would
+        // deadlock the curl worker thread.
+        if (eof) {
             if (handler) {
                 auto ci = new XrdCl::ChunkInfo(offset, 0, buffer);
                 auto obj = new XrdCl::AnyObject();
@@ -677,15 +771,9 @@ File::ReadPrefetch(uint64_t offset, uint64_t size, void *buffer, XrdCl::Response
             m_logger->Debug(kLogXrdClHttp, "%sRead %s (%llu bytes at offset %lld with timeout %lld; starting prefetch of size %lld)", isPgRead ? "Pg" : "", url.c_str(), static_cast<unsigned long long>(size), static_cast<long long>(offset), static_cast<long long>(ts.tv_sec), static_cast<long long>(m_prefetch_size));
         }
 
-        try {
-            // Note we don't set m_last_prefetch_handler here; the constructor will do this automatically if necessary.
-            new PrefetchResponseHandler(*this, offset, size, &m_prefetch_offset, static_cast<char *>(buffer), handler, nullptr, timeout);
-        } catch (std::runtime_error &exc) {
-            m_logger->Warning(kLogXrdClHttp, "Failed to create prefetch response handler: %s", exc.what());
-            m_default_prefetch_handler->m_prefetch_enabled = false;
-            m_prefetch_reads_miss.fetch_add(1, std::memory_order_relaxed);
-            return std::make_tuple(XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errOSError), true);
-        }
+        // Note we don't set m_last_prefetch_handler here; the constructor will do this automatically if necessary.
+        // The handler owns itself and is destroyed from its own HandleResponse().
+        new PrefetchResponseHandler(*this, offset, size, &m_prefetch_offset, static_cast<char *>(buffer), handler, nullptr, timeout);
 
         // If we are prefetching as part of an open (i.e., a "full download"), there's special handling logic
         // to pass along the response headers as file properties.
@@ -737,16 +825,9 @@ File::ReadPrefetch(uint64_t offset, uint64_t size, void *buffer, XrdCl::Response
     if (m_logger->GetLevel() >= XrdCl::Log::LogLevel::DebugMsg) {
         m_logger->Debug(kLogXrdClHttp, "%sRead %s (%llu bytes at offset %lld; using ongoing prefetch)", isPgRead ? "Pg" : "", GetCurrentURL().c_str(), static_cast<unsigned long long>(size), static_cast<long long>(offset));
     }
-    try {
-        // Notice we don't set m_last_prefetch_handler here; as soon as the constructor is invoked, another thread could have
-        // invoked the handler's callback and deleted it.
-        new PrefetchResponseHandler(*this, offset, size, &m_prefetch_offset, static_cast<char *>(buffer), handler, &lock, timeout);
-    } catch (std::runtime_error &exc) {
-        m_logger->Warning(kLogXrdClHttp, "Failed to create prefetch response handler: %s", exc.what());
-        m_default_prefetch_handler->m_prefetch_enabled = false;
-        m_prefetch_reads_miss.fetch_add(1, std::memory_order_relaxed);
-        return std::make_tuple(XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errOSError), true);
-    }
+    // Notice we don't set m_last_prefetch_handler here; as soon as the constructor is invoked, another thread could have
+    // invoked the handler's callback and deleted it.
+    new PrefetchResponseHandler(*this, offset, size, &m_prefetch_offset, static_cast<char *>(buffer), handler, &lock, timeout);
 
     return std::make_tuple(XrdCl::XRootDStatus{}, true);
 }
@@ -977,6 +1058,16 @@ File::GetProperty(const std::string &name,
         return true;
     }
 
+    // Pseudo-property: returns the plugin-global monitoring JSON.  Useful from
+    // tests, which are linked against a separate copy of libXrdClHttp and cannot
+    // call File::GetMonitoringJson() directly — the plugin and the test SO each
+    // own their own copies of the static atomics under RTLD_LOCAL.  Routing
+    // through GetProperty crosses the plugin boundary correctly.
+    if (name == "XrdClHttpMonitoringJson") {
+        value = GetMonitoringJson();
+        return true;
+    }
+
     std::shared_lock lock(m_properties_mutex);
     if (name == "LastURL") {
         value = m_last_url;
@@ -1117,7 +1208,8 @@ File::PrefetchResponseHandler::PrefetchResponseHandler(
     File &parent, off_t offset, size_t size, std::atomic<off_t> *prefetch_offset, char *buffer,
     XrdCl::ResponseHandler *handler, std::unique_lock<std::mutex> *lock, time_t timeout
 )
-    : m_parent(parent),
+    : m_default_handler(parent.m_default_prefetch_handler),
+    m_parent(parent),
     m_handler(handler),
     m_buffer(buffer),
     m_size(size),
@@ -1133,19 +1225,14 @@ File::PrefetchResponseHandler::PrefetchResponseHandler(
         // If lock is nullptr, then we are guaranteed that this is called during the creation
         // of the m_prefetch_op and can skip this check.
         if (lock && m_parent.m_prefetch_op) {
-            // If continuing the prefetch operation fails, then the failure callback
-            // will be invoked; the callback requires the mutex and hence we need to unlock it
-            // here to avoid a deadlock.
+            // Snapshot the op first so it cannot be reset out from under us while the lock is dropped.
+            auto op = m_parent.m_prefetch_op;
             lock->unlock();
-            if (!parent.m_prefetch_op->Continue(parent.m_prefetch_op, this, buffer, size)) {
-                lock->lock();
-                // As soon as we unlock the lock, another thread could have used finished the
-                // operation (which deletes the object); we must be careful to not touch the
-                // object (reference m_*) in the meantime.
-                if (parent.m_last_prefetch_handler == this)
-                    parent.m_last_prefetch_handler = nullptr;
-                throw std::runtime_error("Failed to continue prefetch operation");
-            }
+            // Continue() owns the completion on success or failure. On failure it delivers the error
+            // to this handler, whose HandleResponse() retires the tail pointer, resubmits
+            // any successor that was appended while the lock was dropped, and destroys this
+            // object.
+            op->Continue(op, this, buffer, size);
         }
     }
 }
@@ -1155,51 +1242,92 @@ File::PrefetchResponseHandler::HandleResponse(XrdCl::XRootDStatus *status, XrdCl
     // Ensure that we are deleted once the callback is done.
     std::unique_ptr<PrefetchResponseHandler> owner(this);
 
+    // All accesses to the parent File MUST go through m_default_handler->GetFileLocked()
+    // while holding m_default_handler->m_prefetch_mutex.  If GetFileLocked() returns
+    // nullptr, the parent File has been destroyed (or is being destroyed) and File-
+    // owned memory (m_prefetch_offset, m_last_prefetch_handler, m_prefetch_op, the
+    // counters static methods on File access by pointer) must not be touched.
+
     bool mismatched_size = false;
-    if (status) {
-        if (status->IsOK() && response) {
-            XrdCl::ChunkInfo *ci = nullptr;
-            response->Get(ci);
-            if (ci) {
-                auto missing_bytes = m_size - ci->GetLength();
-                if (missing_bytes) {
-                    mismatched_size = true;
-                    m_prefetch_offset->fetch_sub(missing_bytes, std::memory_order_relaxed);
+    bool parent_alive = false;
+    PrefetchResponseHandler *next = nullptr;
+    std::shared_ptr<XrdClHttp::CurlReadOp> next_op; // op shared_ptr copied out for the Continue() call below
+    bool resubmit_chain = false; // set under the lock; see the teardown comment below
+
+    {
+        std::unique_lock lock(m_default_handler->m_prefetch_mutex);
+        File *parent = m_default_handler->GetFileLocked();
+        parent_alive = (parent != nullptr);
+
+        if (status) {
+            if (status->IsOK() && response) {
+                XrdCl::ChunkInfo *ci = nullptr;
+                response->Get(ci);
+                if (ci) {
+                    auto missing_bytes = m_size - ci->GetLength();
+                    if (missing_bytes) {
+                        mismatched_size = true;
+                        // m_prefetch_offset points into the parent File; only safe to
+                        // touch while the lock is held and the parent is alive.
+                        if (parent_alive) {
+                            m_prefetch_offset->fetch_sub(missing_bytes, std::memory_order_relaxed);
+                        }
+                    }
+                    m_prefetch_bytes_used.fetch_add(ci->GetLength(), std::memory_order_relaxed);
                 }
-                m_prefetch_bytes_used.fetch_add(ci->GetLength(), std::memory_order_relaxed);
+            } else if (!status->IsOK()) {
+                m_prefetch_failed_count.fetch_add(1, std::memory_order_relaxed);
             }
-        } else if (!status->IsOK()) {
-            m_prefetch_failed_count.fetch_add(1, std::memory_order_relaxed);
         }
-    }
 
-    PrefetchResponseHandler *next;
-    {
-        std::unique_lock lock(m_parent.m_default_prefetch_handler->m_prefetch_mutex);
         next = m_next;
-    }
-    if (next) {
-        if (status && status->IsOK() && !mismatched_size) {
-            m_parent.m_prefetch_op->Continue(m_parent.m_prefetch_op, next, next->m_buffer, next->m_size);
-        } else {
-            // On failure resubmit subsequent operations.
-            // All the subsequent ops also depend on us having the expected read length (otherwise the
-            // file offsets are incorrect).  If there's a mismatched read size (shorter actual bytes available
-            // than what is originally requested), then that's another sign of potential issue and we disable
-            // the prefetch mechanism.
-            m_parent.m_default_prefetch_handler->DisablePrefetch();
-            next->ResubmitOperation();
+        // Snapshot the prefetch op while the parent is still alive; we will use it
+        // outside the lock to continue the next handler in the chain.
+        if (parent_alive) {
+            next_op = parent->m_prefetch_op;
+        }
+
+        // Decide here -- under the same lock that ReadPrefetch uses to re-check
+        // m_prefetch_enabled and to read m_last_prefetch_handler -- whether the rest of
+        // the chain can be handed to the in-flight op or has to be torn down and
+        // resubmitted as ordinary reads.  The decision and the teardown must be atomic
+        // with respect to that reader: if a Read can observe prefetch still enabled
+        // alongside a tail pointer that ResubmitOperation is about to free, it links its
+        // handler onto a dead node, nothing ever invokes it, and its caller blocks
+        // forever (XrdPfc waits on an untimed condition variable).
+        bool chain_continues = next && parent_alive && next_op &&
+                               status && status->IsOK() && !mismatched_size;
+        resubmit_chain = next && !chain_continues;
+
+        if (resubmit_chain || !status || !status->IsOK()) {
+            // Detach the entire chain from the File and stop further appends.  Every
+            // handler reachable from `next`, and `this`, is destroyed below.
+            m_default_handler->m_prefetch_enabled.store(false, std::memory_order_relaxed);
+            if (parent_alive) {
+                parent->m_last_prefetch_handler = nullptr;
+                // Only an outright failure drops the File's reference to the op, as
+                // before.  A short read leaves it in place so the full-download EOF
+                // check in File::Read keeps working.
+                if (!status || !status->IsOK()) {
+                    parent->m_prefetch_op.reset();
+                }
+            }
+        } else if (parent_alive && !next && parent->m_last_prefetch_handler == this) {
+            // Success with nothing queued behind us: we are the tail, so retire it in
+            // the same critical section that consumed m_next.
+            parent->m_last_prefetch_handler = nullptr;
         }
     }
 
-    {
-        std::unique_lock lock(m_parent.m_default_prefetch_handler->m_prefetch_mutex);
-        if (m_parent.m_last_prefetch_handler == this) {
-            m_parent.m_last_prefetch_handler = nullptr;
-        }
-        if (!status || !status->IsOK()) {
-            m_parent.m_prefetch_op.reset();
-            m_parent.m_default_prefetch_handler->m_prefetch_enabled = false;
+    if (next) {
+        if (!resubmit_chain) {
+            next_op->Continue(next_op, next, next->m_buffer, next->m_size);
+        } else {
+            // All the subsequent ops depend on us having read the expected length
+            // (otherwise the file offsets are wrong), so a short read tears the chain
+            // down exactly like an error does.  Prefetch was disabled and the chain
+            // detached above, so this walk owns every node it visits.
+            next->ResubmitOperation(status);
         }
     }
 
@@ -1208,18 +1336,50 @@ File::PrefetchResponseHandler::HandleResponse(XrdCl::XRootDStatus *status, XrdCl
 }
 
 void
-File::PrefetchResponseHandler::ResubmitOperation()
+File::PrefetchResponseHandler::ResubmitOperation(XrdCl::XRootDStatus *fallback_status)
 {
-    m_parent.m_logger->Debug(kLogXrdClHttp, "Resubmitting waiting prefetch operations as new reads due to prefetch failure");
+    // Precondition, established by the caller while holding m_prefetch_mutex: this
+    // chain has been detached from the File (m_last_prefetch_handler cleared) and
+    // prefetching disabled.  Nothing can append to it any more, so this walk owns
+    // every node it visits and may free them outside the lock.
+    m_default_handler->m_logger->Debug(kLogXrdClHttp,
+        "Resubmitting waiting prefetch operations as new reads due to prefetch failure");
     PrefetchResponseHandler *next = this;
     while (next) {
         auto cur = next;
-        auto st = next->m_parent.Read(next->m_offset, next->m_size, next->m_buffer, next->m_handler, next->m_timeout);
-        if (!st.IsOK() && next->m_handler) {
-            next->m_handler->HandleResponse(new XrdCl::XRootDStatus(st), nullptr);
+        // Try to resubmit as a direct (non-prefetch) Read.  Only safe to call if the
+        // parent File is still alive — otherwise propagate the failure status directly
+        // to the user's handler.
+        XrdCl::XRootDStatus *delivered_status = nullptr;
+        {
+            std::unique_lock lock(next->m_default_handler->m_prefetch_mutex);
+            File *parent = next->m_default_handler->GetFileLocked();
+            if (parent) {
+                lock.unlock();
+                auto st = parent->Read(next->m_offset, next->m_size, next->m_buffer,
+                                       next->m_handler, next->m_timeout);
+                if (!st.IsOK()) {
+                    delivered_status = new XrdCl::XRootDStatus(st);
+                }
+            } else if (fallback_status) {
+                // Parent gone; deliver the cancellation reason verbatim.
+                delivered_status = new XrdCl::XRootDStatus(*fallback_status);
+            } else {
+                delivered_status = new XrdCl::XRootDStatus(
+                    XrdCl::stError, XrdCl::errOperationExpired,
+                    XrdClHttp::kPrefetchCancelledOnClose,
+                    "File closed before prefetched read completed");
+            }
+        }
+        if (delivered_status) {
+            if (next->m_handler) {
+                next->m_handler->HandleResponse(delivered_status, nullptr);
+            } else {
+                delete delivered_status;
+            }
         }
         {
-            std::unique_lock lock(next->m_parent.m_default_prefetch_handler->m_prefetch_mutex);
+            std::unique_lock lock(next->m_default_handler->m_prefetch_mutex);
             next = next->m_next;
         }
         delete cur;
