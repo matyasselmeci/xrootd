@@ -400,6 +400,16 @@ File::Open(const std::string      &url,
         return XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errInvalidOp);
     }
 
+    // XrdCl loads the plugin object on the first Open, so properties set before it
+    // are lost.  Callers (e.g., XrdClPelican) therefore issue a special no-op Open
+    // (Compress flag, no access mode, no handler, zero timeout) to force the load;
+    // it must not start a real open.
+    if ((flags == XrdCl::OpenFlags::Compress) && (mode == XrdCl::Access::None) &&
+        (handler == nullptr) && (timeout == 0))
+    {
+        return XrdCl::XRootDStatus();
+    }
+
     m_open_flags = flags;
 
     m_header_timeout.tv_nsec = m_default_header_timeout.tv_nsec;
