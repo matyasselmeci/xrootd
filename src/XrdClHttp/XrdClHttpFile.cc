@@ -23,6 +23,8 @@
 
 #include <charconv>
 #include <iostream>
+#include <functional>
+#include <thread>
 
 using namespace XrdClHttp;
 
@@ -270,7 +272,14 @@ File::CancelPrefetch() {
     // return 0 from the write callback, and tear the slot down via CURLE_WRITE_ERROR.
 }
 
+// Diagnostic: identify the File instance and thread for lifecycle tracing.
+static unsigned long DiagTid() {
+    return static_cast<unsigned long>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+}
+
 File::~File() noexcept {
+    m_logger->Error(kLogXrdClHttp, "DIAG File=%p destroyed tid=%lu opened=%d url=%s",
+                    static_cast<void*>(this), DiagTid(), static_cast<int>(m_is_opened), m_url.c_str());
     CancelPrefetch();
     // Detach the prefetch default handler from this File so any in-flight
     // PrefetchResponseHandler that wakes up after destruction completes sees a
@@ -384,6 +393,8 @@ File::Open(const std::string      &url,
            XrdCl::ResponseHandler *handler,
            time_t                  timeout)
 {
+    m_logger->Error(kLogXrdClHttp, "DIAG File=%p Open tid=%lu opened=%d prev_url=%s new_url=%s",
+                    static_cast<void*>(this), DiagTid(), static_cast<int>(m_is_opened), m_url.c_str(), url.c_str());
     if (m_is_opened) {
         m_logger->Error(kLogXrdClHttp, "URL %s already open", url.c_str());
         return XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errInvalidOp);
@@ -470,6 +481,8 @@ XrdCl::XRootDStatus
 File::Close(XrdCl::ResponseHandler *handler,
                         time_t timeout)
 {
+    m_logger->Error(kLogXrdClHttp, "DIAG File=%p Close tid=%lu opened=%d url=%s",
+                    static_cast<void*>(this), DiagTid(), static_cast<int>(m_is_opened), m_url.c_str());
     if (!m_is_opened) {
         m_logger->Error(kLogXrdClHttp, "Cannot close.  URL isn't open");
         return XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errInvalidOp);
