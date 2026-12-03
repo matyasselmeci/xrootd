@@ -311,6 +311,9 @@ File::Open(const std::string      &url,
     if ((flags == XrdCl::OpenFlags::Compress) && (mode == XrdCl::Access::None) &&
         (handler == nullptr) && (timeout == 0))
     {
+        if (!m_default_prefetch_handler) {
+            m_default_prefetch_handler.reset(new PrefetchDefaultHandler(*this));
+        }
         return XrdCl::XRootDStatus();
     }
 

@@ -56,9 +56,13 @@ TEST_F(CurlReadFixture, NoopOpenThenOpenTest)
 
     XrdCl::File fh;
     url += "?authz=" + GetReadToken();
-    auto rv = fh.Open(url, XrdCl::OpenFlags::Compress, XrdCl::Access::None, static_cast<time_t>(0));
+    auto rv = fh.Open(url, XrdCl::OpenFlags::Compress, XrdCl::Access::None, nullptr, 0);
     ASSERT_TRUE(rv.IsOK()) << rv.ToString();
     ASSERT_FALSE(fh.IsOpen());
+    ASSERT_TRUE(fh.SetProperty("XrdClHttpPrefetchSize", "1024"));
+    std::string prefetching;
+    ASSERT_TRUE(fh.GetProperty("IsPrefetching", prefetching));
+    ASSERT_EQ(prefetching, "true");
 
     rv = fh.Open(url, XrdCl::OpenFlags::Read, XrdCl::Access::Mode(0755), static_cast<time_t>(0));
     ASSERT_TRUE(rv.IsOK()) << rv.ToString();

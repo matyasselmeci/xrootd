@@ -51,6 +51,10 @@ gtest() {
     gtest xrdcl-test
 }
 
+@test "CurlReadFixture.NoopOpenThenOpenTest" {
+    gtest xrdcl-test
+}
+
 @test "CurlReadFixture.PrefetchTimeoutTest" {
     gtest xrdcl-test
 }
