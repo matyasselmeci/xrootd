@@ -304,6 +304,19 @@ File::Open(const std::string      &url,
            XrdCl::ResponseHandler *handler,
            time_t                  timeout)
 {
+    // XrdCl loads the plugin object on the first Open, so properties set before it
+    // are lost.  Callers (e.g., XrdClPelican) therefore issue a special no-op Open
+    // (Compress flag, no access mode, no handler, zero timeout) to force the load;
+    // it must not start a real open.
+    if ((flags == XrdCl::OpenFlags::Compress) && (mode == XrdCl::Access::None) &&
+        (handler == nullptr) && (timeout == 0))
+    {
+        if (!m_default_prefetch_handler) {
+            m_default_prefetch_handler.reset(new PrefetchDefaultHandler(*this));
+        }
+        return XrdCl::XRootDStatus();
+    }
+
     if (m_is_opened) {
         m_logger->Error(kLogXrdClHttp, "URL %s already open", url.c_str());
         return XrdCl::XRootDStatus(XrdCl::stError, XrdCl::errInvalidOp);

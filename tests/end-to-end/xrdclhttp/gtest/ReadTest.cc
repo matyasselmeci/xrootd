@@ -46,6 +46,31 @@ TEST_F(CurlReadFixture, SerialTest)
     ASSERT_NO_FATAL_FAILURE(WritePattern(url, chunk_ctr * 100'000, 'a', chunk_ctr * 10'000));
 }
 
+// A no-op "plugin load" Open (Compress, no access mode, no handler, zero timeout)
+// must not start a real open; the subsequent real Open must still succeed.
+TEST_F(CurlReadFixture, NoopOpenThenOpenTest)
+{
+    auto chunk_ctr = 1;
+    auto url = GetOriginURL() + "/test/read_noop_open";
+    ASSERT_NO_FATAL_FAILURE(WritePattern(url, chunk_ctr * 100'000, 'a', chunk_ctr * 10'000));
+
+    XrdCl::File fh;
+    url += "?authz=" + GetReadToken();
+    auto rv = fh.Open(url, XrdCl::OpenFlags::Compress, XrdCl::Access::None, nullptr, 0);
+    ASSERT_TRUE(rv.IsOK()) << rv.ToString();
+    ASSERT_FALSE(fh.IsOpen());
+    ASSERT_TRUE(fh.SetProperty("XrdClHttpPrefetchSize", "1024"));
+    std::string prefetching;
+    ASSERT_TRUE(fh.GetProperty("IsPrefetching", prefetching));
+    ASSERT_EQ(prefetching, "true");
+
+    rv = fh.Open(url, XrdCl::OpenFlags::Read, XrdCl::Access::Mode(0755), static_cast<time_t>(0));
+    ASSERT_TRUE(rv.IsOK()) << rv.ToString();
+    ASSERT_TRUE(fh.IsOpen());
+    rv = fh.Close();
+    ASSERT_TRUE(rv.IsOK()) << rv.ToString();
+}
+
 // Ensure that curl reads operate after the prefetch times out.
 TEST_F(CurlReadFixture, PrefetchTimeoutTest)
 {
